@@ -183,6 +183,14 @@ async function buildLabelHtml(p: MachineProfile, rollNo: number, gross: number, 
   // วันผลิต = วันที่ชั่งจริง (รีปริ้นใช้ created_at) · ถ้าไม่ส่งมา = วันนี้ (ตอนชั่ง)
   const baseDate = prodDate ? new Date(prodDate) : new Date()
   const mfgDate = thaiDate(baseDate)
+  // วันหมดอายุ = วันผลิต + 6 เดือน (ใช้ใน QR หาดทิพย์)
+  // QR หาดทิพย์ใช้วันที่แบบ วว.ดด.ปปปป (ค.ศ.) เช่น 24.11.2026 — ตัวหนังสือบนใบยังเป็น พ.ศ. เหมือนเดิม
+  const qrDate = (d: Date) => {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Bangkok', day: '2-digit', month: '2-digit', year: 'numeric' }).formatToParts(d)
+    const g = (t: string) => parts.find(x => x.type === t)?.value ?? ''
+    return `${g('day')}.${g('month')}.${g('year')}`
+  }
+  const expBase = new Date(baseDate); expBase.setMonth(expBase.getMonth() + 6)
   const core    = parseFloat(p.coreWeight) || 0
   // QR: ลูกค้าหาดทิพย์ = ข้อความรายละเอียดม้วน (เครื่องสแกนของลูกค้ายิงแล้วได้ข้อมูลเลย)
   //     ลูกค้าอื่น = ลิงก์หน้ารายละเอียดม้วนเหมือนเดิม
@@ -190,23 +198,18 @@ async function buildLabelHtml(p: MachineProfile, rollNo: number, gross: number, 
   const detailUrl = rollId ? `${appUrl}/?roll=${rollId}` : `${appUrl}/`
   const qrAsText  = (p.custName ?? '').includes('หาดทิพ')
   const qrText = !qrAsText ? detailUrl : [
-    // 3 บรรทัดแรก + Customer ท้ายสุด = ลำดับที่หาดทิพย์ขอ · Item Code ของลูกค้า = Product Code ของเรา
-    `Supplier: BWP`,
-    `Size: ${p.widthCm}${p.widthUnit ?? 'cm'}.x${p.thickMc}mc.`,
-    `Item Code: ${p.productCode || '-'}`,
-    `Product: ${p.productName || '-'}`,
-    `Mat: ${p.matCode || '-'}`,
-    `Lot No: ${p.lotNo || '-'}`,
-    `Roll No: ${rollNo === 0 ? '-' : rollNo}`,
-    `Length: ${p.length || '-'} M.${p.pcs ? ` / ${p.pcs} Pcs.` : ''}`,
-    `Net: ${fmt(net, dec)} Kgs.`,
-    `Gross: ${fmt(gross, dec)} Kgs.`,
-    `Core: ${fmt(core, dec)} Kg`,
-    `MFG: ${mfgDate}`,
-    `Machine: ${p.machine_no || '-'}`,
-    // ชื่อลูกค้าตายตัว — งานบางเครื่องกรอกชื่อสั้น "หาดทิพย์" ให้ QR ออกชื่อเดียวกันทุกใบ
-    `Customer: บริษัท หาดทิพย์ จำกัด (มหาชน)`,
-  ].join('\r\n')
+    // รูปแบบที่หาดทิพย์กำหนด: ค่าล้วน ไม่มีชื่อหัวข้อ คั่นด้วย ; บรรทัดเดียว 8 ช่อง
+    //   ตัวอย่างของลูกค้า: CBC;5001201;13.09.2026;8,640;PC;220031;01.10.2026;19.11.2026
+    //   Supplier ; รหัสสินค้า (Mat Code) ; Batch (Lot) ; จำนวน (นน.สุทธิ) ; หน่วย ; ลำดับ (เลขม้วน) ; MFG ; EXP
+    `BWP`,
+    `${p.matCode || '-'}`,
+    `${p.lotNo || '-'}`,
+    `${fmt(net, dec)}`,
+    `Kg`,
+    `${rollNo === 0 ? '-' : rollNo}`,
+    `${qrDate(baseDate)}`,
+    `${qrDate(expBase)}`,
+  ].join(';')
 
   // generate QR เป็น PNG data URL (ไม่ต้องพึ่ง internet)
   const makeQR = async (px: number) => {

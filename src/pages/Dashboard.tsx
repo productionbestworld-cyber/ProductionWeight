@@ -177,12 +177,16 @@ export default function Dashboard({ dept, readOnly = false }: { dept?: 'blow'|'r
         .lte('created_at', to.toISOString())
         .order('created_at', { ascending: true })),
       Promise.all([
-      supabase
+      // ใบสรุปงาน — ดึงทีละหน้าเหมือนม้วน กันเพดาน 1000 แถวตัดข้อมูลเงียบ ๆ
+      //   (ช่วงวันกว้าง ๆ + งานที่ถูกปิดหลายรอบ ทำให้เกิน 1000 ได้จริง)
+      fetchAll(() => supabase
         .from('job_summaries')
         .select('*')
         .gte('closed_at', from.toISOString())
         .lte('closed_at', to.toISOString())
-        .order('closed_at', { ascending: false }),
+        // ⚠ .order ต้อง unique — fetchAll แบ่งหน้าด้วย .range() ถ้าเรียงด้วยคีย์ที่ซ้ำได้
+        //   แถวเดียวกันจะโผล่ 2 หน้า (หรือหายไป) → ยอด good_kg ที่เอาไปบวกรวมเพี้ยน
+        .order('closed_at', { ascending: false }).order('id', { ascending: false })).then(d => ({ data: d })),
       supabase
         .from('transfer_documents')
         .select('*')
@@ -227,13 +231,15 @@ export default function Dashboard({ dept, readOnly = false }: { dept?: 'blow'|'r
         .lte('created_at', to.toISOString())
         .order('created_at', { ascending: true }))
         .then(data => { if (data.length) setRolls(data) })
-      supabase
+      fetchAll(() => supabase
         .from('job_summaries')
         .select('*')
         .gte('closed_at', from.toISOString())
         .lte('closed_at', to.toISOString())
-        .order('closed_at', { ascending: false })
-        .then(({ data }) => { if (data) setJobs(data) })
+        .order('closed_at', { ascending: false }).order('id', { ascending: false }), { strict: true })
+        // strict + catch — แยก "ช่วงวันที่ไม่มีใบสรุปจริง" (ต้องล้างรายการ) ออกจาก "โหลดพลาด" (ต้องคงของเดิม)
+        //   ถ้าเช็คแค่ data.length ช่วงที่ว่างจริงจะค้างรายการเก่าไว้ = ตัวเลขบนจอไม่ตรงช่วงที่เลือก
+        .then(data => setJobs(data), () => {})
       supabase
         .from('transfer_documents')
         .select('*')

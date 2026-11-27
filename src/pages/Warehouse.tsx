@@ -306,7 +306,7 @@ export default function Warehouse({ dept, readOnly = false }: { dept?: 'blow'|'r
   const [shipping, setShipping] = useState(false)
 
   // ── จัดส่งตาม Item (แท็บใหม่) ──────────────────────────────────────────────
-  const [delItem,   setDelItem]   = useState<string | null>(null)   // item_code ที่เลือก
+  const [delItem,   setDelItem]   = useState<string | null>(null)   // คีย์กลุ่มที่เลือก = item_code + ชื่อสินค้า
   const [delSel,    setDelSel]    = useState<Set<string>>(new Set()) // roll id ที่ติ๊กส่ง
   const [delTarget, setDelTarget] = useState('')                     // เป้า kg (พิมพ์เอง)
   const [delStaff,  setDelStaff]  = useState('')
@@ -781,13 +781,20 @@ export default function Warehouse({ dept, readOnly = false }: { dept?: 'blow'|'r
   // สต็อกพร้อมจัด = ม้วนดีในคลังที่ยังไม่ส่ง + ยังไม่ผูก SO อื่น
   const delAvailable = useMemo(() => stock.filter(r => !r.so_id), [stock])
 
-  // จัดกลุ่มเป็นราย item (1 กรอบ = 1 สินค้า)
+  // จัดกลุ่มเป็นราย item (1 กรอบ = 1 สินค้า ของ 1 ลูกค้า)
+  // คีย์ = item_code + ชื่อสินค้า + ลูกค้า
+  // (ใช้ item_code ตัวเดียวไม่พอ: โค้ดซ้ำแต่คนละชื่อสินค้าจะถูกยุบรวมกัน และม้วนที่ไม่มีโค้ดจะไปปนกับกลุ่มที่มีโค้ด
+  //  ส่วนลูกค้าต้องแยก ไม่งั้นหยิบม้วนข้ามลูกค้ามาลงใบส่งของใบเดียวกันได้)
   const itemGroups = useMemo(() => {
-    const m = new Map<string, { item_code: string; product_name: string; customer: string; size: string; rolls: Roll[]; wos: Set<string> }>()
+    const m = new Map<string, { key: string; item_code: string; product_name: string; customer: string; size: string; rolls: Roll[]; wos: Set<string> }>()
     for (const r of delAvailable) {
-      const ic = ((r as any).item_code ?? '').trim() || (r.product_name ?? '?')
-      if (!m.has(ic)) m.set(ic, { item_code: ic, product_name: r.product_name ?? '?', customer: r.customer ?? '', size: sizeLabel(r), rolls: [], wos: new Set() })
-      const g = m.get(ic)!
+      const ic = ((r as any).item_code ?? '').trim()
+      const pn = (r.product_name ?? '').trim() || '?'
+      // ชื่อลูกค้าบางแถวมี NBSP ปน — normalize ก่อนทำคีย์ ไม่งั้นลูกค้าเจ้าเดียวแตกเป็น 2 การ์ด
+      const cn = String(r.customer ?? '').replace(/[   ]/g, ' ').replace(/\s+/g, ' ').trim()
+      const key = `${ic}__${pn}__${cn.toLowerCase()}`
+      if (!m.has(key)) m.set(key, { key, item_code: ic, product_name: pn, customer: cn, size: sizeLabel(r), rolls: [], wos: new Set() })
+      const g = m.get(key)!
       g.rolls.push(r); g.wos.add(((r as any).work_order ?? '').trim())
     }
     let list = Array.from(m.values())
@@ -795,10 +802,10 @@ export default function Warehouse({ dept, readOnly = false }: { dept?: 'blow'|'r
       const q = delSearch.toLowerCase()
       list = list.filter(g => [g.item_code, g.product_name, g.customer].some(x => String(x).toLowerCase().includes(q)))
     }
-    return list.sort((a, b) => a.product_name.localeCompare(b.product_name))
+    return list.sort((a, b) => a.customer.localeCompare(b.customer) || a.product_name.localeCompare(b.product_name) || a.item_code.localeCompare(b.item_code))
   }, [delAvailable, delSearch])
 
-  const selItemGroup = useMemo(() => itemGroups.find(g => g.item_code === delItem) ?? null, [itemGroups, delItem])
+  const selItemGroup = useMemo(() => itemGroups.find(g => g.key === delItem) ?? null, [itemGroups, delItem])
 
   // ม้วนของ item ที่เลือก เรียง FIFO (เก่า→ใหม่) + จัดกลุ่มตาม WO ไว้แสดง
   const delItemWOs = useMemo(() => {
@@ -849,7 +856,7 @@ export default function Warehouse({ dept, readOnly = false }: { dept?: 'blow'|'r
     if (!delStaff.trim()) { alert('กรุณากรอกชื่อผู้จัดส่ง'); return }
     // เหตุผลเดียวกับ handleShip — ยิงเฉพาะม้วนที่จะพิมพ์ลงใบจริง
     if (delPicked.length === 0) { alert('เลือกม้วนที่จะส่งก่อน'); return }
-    if (!confirm(`ยืนยันจัดส่ง ${delPicked.length} ม้วน · ${fmt(delPickedKg)} Kgs. ?\nสินค้า: ${selItemGroup?.product_name ?? ''}`)) return
+    if (!confirm(`ยืนยันจัดส่ง ${delPicked.length} ม้วน · ${fmt(delPickedKg)} Kgs. ?\nสินค้า: ${selItemGroup?.product_name ?? ''}${selItemGroup?.item_code ? ` (${selItemGroup.item_code})` : ''}`)) return
     setDelShipping(true)
     try {
       const now = new Date().toISOString()
@@ -1260,15 +1267,15 @@ export default function Warehouse({ dept, readOnly = false }: { dept?: 'blow'|'r
                 {itemGroups.length === 0 ? <p className="text-slate-600 text-sm py-10 text-center">ไม่มีสต็อก</p>
                 : itemGroups.map(g => {
                   const kg = g.rolls.reduce((s, r) => s + (r.weight ?? 0), 0)
-                  const isSel = delItem === g.item_code
+                  const isSel = delItem === g.key
                   return (
-                    <button key={g.item_code} onClick={() => { setDelItem(g.item_code); setDelSel(new Set()); setDelOpenWO(new Set()) }}
+                    <button key={g.key} onClick={() => { setDelItem(g.key); setDelSel(new Set()); setDelOpenWO(new Set()) }}
                       className={`w-full text-left px-4 py-3 transition-colors ${isSel ? 'bg-brand-600/20 border-l-4 border-brand-500' : 'hover:bg-slate-800/50 border-l-4 border-transparent'}`}>
                       <p className="text-white text-sm font-semibold leading-tight flex items-center gap-1.5 flex-wrap">
                         {g.product_name}
                         {g.size && <span className="text-[9px] font-black bg-brand-500/20 text-brand-200 px-1 py-0.5 rounded">{g.size}</span>}
                       </p>
-                      <p className="text-slate-500 text-[10px] mt-0.5">{g.item_code} · {g.customer}</p>
+                      <p className="text-slate-500 text-[10px] mt-0.5">{g.item_code || '(ไม่มีรหัสสินค้า)'} · {g.customer || '(ไม่ระบุลูกค้า)'}</p>
                       <p className="text-[11px] mt-1"><span className="text-brand-300 font-black">{fmt(kg,1)}</span> <span className="text-slate-500">kg · {g.rolls.length} ม้วน · {g.wos.size} WO</span></p>
                     </button>
                   )

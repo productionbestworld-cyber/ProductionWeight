@@ -2195,9 +2195,9 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
       const ic = (profile.itemCode ?? '').trim()
       if ((profile as any).newSystem && ic) {
         // ชุดระบบใหม่: เลขม้วนต่อเนื่องตาม item code (ม้วนดี + ยังไม่โอน)
-        const { data } = await supabase.from('production_rolls')
-          .select('roll_no').eq('item_code', ic).eq('roll_type', 'good').eq('new_system', true).eq('transferred', false)
-        next = Math.max(0, ...(data ?? []).map((r: any) => r.roll_no ?? 0)) + 1
+        //   ใช้ helper ตัวเดียวกับฝั่งเซฟ — เดิมเป็น query เปล่าที่โดน cap 1000 แถว
+        //   ทำให้เลขที่โชว์ในป๊อปอัพต่ำกว่าเลขที่ระบบเซฟจริง (โชว์อย่าง เซฟอีกอย่าง)
+        next = await nextNewSystemRollNo(ic)
       } else {
         next = rollNo
       }
@@ -2267,10 +2267,14 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
 
   // sync queue เมื่อออนไลน์
   useEffect(() => {
+    // กันวิ่งซ้อนกัน (interval ยิงทับ event 'online') — ม้วนเดียวถูกไล่ insert 2 รอบพร้อมกัน
+    let flushing = false
     async function flushQueue() {
       const q = loadQueue()
-      if (!q.length || !navigator.onLine) return
+      if (!q.length || !navigator.onLine || flushing) return
+      flushing = true
       setSyncing(true)
+      try {
       // กันบันทึกซ้ำ (idempotent): ม้วนเดียวกัน = machine+lot+created_at เดียวกัน (created_at ตั้งตอนชั่ง มิลลิวินาที)
       //   → ถ้ามีใน DB อยู่แล้ว ถือว่า "บันทึกสำเร็จ" ลบออกจากคิว ไม่ insert ซ้ำ (flush กี่รอบก็ไม่เกิดม้วนซ้ำ)
       const alreadySaved = async (item: any): Promise<boolean> => {
@@ -2291,16 +2295,28 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
             // ม้วนเดิม (created_at เดียวกัน) อยู่ใน DB แล้ว → ถือว่าสำเร็จ ห้าม gen เลขใหม่ insert ซ้ำ
             if (await alreadySaved(item)) { error = null }
             else {
-              // เลขชนกับม้วน "คนละตัว" จริง → หาเลขว่างเฉพาะ WO เดียวกัน แล้วลองใหม่
-              const existing = await fetchAll(() => supabase.from('production_rolls')
-                .select('roll_no, roll_type, work_order')
-                .eq('machine_no', item.machine_no)
-                .eq('lot_no', item.lot_no)
-                .order('id', { ascending: true }))
-              const sameType = existing.filter((x:any) => x.roll_type === item.roll_type
-                && (x.work_order ?? '') === (item.work_order ?? ''))
-              const taken = new Set(sameType.map((x:any) => x.roll_no).filter(Boolean))
-              let n = 1; while (taken.has(n)) n++
+              // เลขชนกับม้วน "คนละตัว" จริง → หาเลขใหม่ แล้วลองใหม่
+              // ⚠ ต้องใช้กติกาเดียวกับตอนชั่ง (handleSave) เป๊ะ ๆ ไม่งั้นเลขที่ sync ลง DB
+              //   ไม่ตรงกับใบปะหน้าที่ปริ้นไปแล้วตอนชั่ง:
+              //   · เป่า/พิมพ์ → เลขต่อเนื่อง max+1 (ห้าม gap-fill) · นับเฉพาะ WO เดียวกัน
+              //   · กรอ       → เติมเลขที่หาย (gap-fill) · นับทั้ง Lot (งานรวมมีหลาย WO ใน Lot เดียว)
+              const itemIsRework = (item.section ?? 'blow') === 'rewind'
+              let n: number
+              if (item.new_system && item.roll_type === 'good') {
+                // ชุดระบบใหม่ (กรอ): ยึด item_code ข้ามทุก Lot — helper ตัวเดียวกับ handleSave
+                //   strict — อ่านไม่ครบให้โยน error ไป catch ด้านล่าง ม้วนจะค้างคิวแล้วลองใหม่รอบหน้า
+                //   (ดีกว่าแจกเลขต่ำกว่าจริงแล้วทับม้วนเก่า)
+                n = await nextNewSystemRollNo(item.item_code ?? '', true)
+              } else {
+                const existing = await fetchAll(() => supabase.from('production_rolls')
+                  .select('roll_no, roll_type, work_order')
+                  .eq('machine_no', item.machine_no)
+                  .eq('lot_no', item.lot_no)
+                  .order('id', { ascending: true }))
+                const sameType = existing.filter((x:any) => x.roll_type === item.roll_type
+                  && (itemIsRework || (x.work_order ?? '') === (item.work_order ?? '')))
+                n = nextRollNo(sameType, itemIsRework)
+              }
               const retry = await supabase.from('production_rolls').insert({ ...item, roll_no: n })
               error = retry.error
             }
@@ -2308,13 +2324,19 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
           if (error) remaining.push(item)
         } catch { remaining.push(item) }
       }
-      saveQueue(remaining)
-      setQueue(remaining)
-      setSyncing(false)
+      try { saveQueue(remaining); setQueue(remaining) } catch {}
+      } finally {
+        // ปลดล็อกเสมอจริง ๆ — ถ้าหลุด flushing ค้าง true คิวออฟไลน์จะไม่ถูก sync อีกเลยทั้ง session
+        setSyncing(false)
+        flushing = false
+      }
     }
     flushQueue()
     window.addEventListener('online', flushQueue)
-    return () => window.removeEventListener('online', flushQueue)
+    // ⚠ เน็ตไม่หลุดแต่เซิร์ฟเวอร์สะดุด (5xx/timeout) — event 'online' ไม่ยิง ม้วนจะค้างคิว
+    //   จนกว่าจะรีโหลดหน้า → ลองซ้ำเองทุก 60 วิ (ไม่มีคิวก็คืนทันที ไม่ยิง DB)
+    const iv = setInterval(flushQueue, 60_000)
+    return () => { window.removeEventListener('online', flushQueue); clearInterval(iv) }
   }, [])
 
   const [weighType,    setWeighType]    = useState<'good'|'bad'|'scrap'>('good')
@@ -2363,6 +2385,22 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
     return i
   }
 
+  // ── เลขม้วนถัดไปของ "ชุดระบบใหม่" (กรอ) — ยึด item_code ข้ามทุก Lot เฉพาะที่ยังไม่โอน ──
+  //   กติกานี้ถูกใช้ 4 ที่ (จอ · ตอนเซฟ · ตอนเซฟแล้วเลขชน · ตอน sync คิวออฟไลน์)
+  //   เคยเขียนแยกกันแล้วเพี้ยนกัน → รวมไว้ที่เดียว ทุกที่จะได้เลขเดียวกันเสมอ
+  //   strict=true (ฝั่งที่จะ "เขียน" ลง DB): โหลดไม่ครบให้โยน error ดีกว่าได้ max ต่ำกว่าจริงแล้วแจกเลขซ้ำ
+  //   strict=false (ฝั่งที่แค่ "โชว์"): โหลดพลาดก็แค่ตัวเลขบนจอไม่ตรง ไม่เสียข้อมูล
+  async function nextNewSystemRollNo(itemCode: string, strict = false): Promise<number> {
+    const rows = await fetchAll(() => supabase.from('production_rolls')
+      .select('roll_no').eq('item_code', (itemCode ?? '').trim()).eq('roll_type', 'good')
+      .eq('new_system', true).eq('transferred', false).order('id', { ascending: true }),
+      { strict })
+    return Math.max(0, ...rows.map((x: any) => x.roll_no ?? 0)) + 1
+  }
+
+  // ตัวนับรอบโหลดม้วน — ผลรอบที่ไม่ใช่รอบล่าสุดจะถูกทิ้ง (กันของเก่าทับของใหม่)
+  const rollsReqRef = useRef(0)
+
   // โหลดม้วนทั้งหมดของ machine+lot นี้ — merge กับ offline queue เพื่อไม่ให้เลขม้วนชน
   async function loadRollsForMachine() {
     // หมายเหตุ: การข้ามเดือนจัดการที่ตอน "บันทึกม้วน" (saveRoll) แบบ ปิดยอดเดือนเก่า+เปิดงานเดือนใหม่
@@ -2380,6 +2418,13 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
     // ⚠ Lot ที่ถูกใช้ซ้ำหลาย WO สะสมเกิน 1000 ม้วน → ต้องดึงทีละหน้า ไม่งั้นโดน cap 1000
     //   เอาม้วนใหม่สุดหาย → เลขม้วนถัดไปเด้งผิด (เคยได้ 44 แทน 47). freshStart กรอง WO ในตัว
     //   query เลยลดจำนวนแถวลงมาก + เร็วขึ้น
+    // ⚠ กันผลรอบเก่ามาทับรอบใหม่ (request guard) — ฟังก์ชันนี้ถูกยิงจาก 3 ทางพร้อมกันได้
+    //   (mount · effect[freshStart/WO/Lot] · realtime callback) รอบเก่าที่ query ช้ากว่า
+    //   ลงทีหลังจะทับยอด/เลขม้วนของรอบใหม่ — ตอนข้ามเดือนคือยอด lot เก่าทับ lot ใหม่
+    //   (บั๊กคลาสเดียวกับหน้าโอน v2.30.0) · นับรอบหลังผ่านด่าน early-return แล้วเท่านั้น
+    //   ไม่งั้นรอบที่คืนเปล่า ๆ จะไปทำให้รอบที่กำลังโหลดอยู่ถูกทิ้งโดยไม่มีอะไรมาแทน
+    const myReq = ++rollsReqRef.current
+    const stale = () => myReq !== rollsReqRef.current
     // ⚠ strict: โหลดพลาด (เน็ตสะดุด/5xx) ต้อง throw — ห้ามคืน [] เงียบ ๆ
     //   ไม่งั้นจอจะล้างลิสต์ + เลขม้วนถอยกลับ #1 → ชั่งทับม้วนเก่า (เคส BL06 26/8/2026)
     let data: any[]
@@ -2394,6 +2439,10 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
       }, { strict: true })
     } catch (e) {
       // โหลดไม่สำเร็จ → คงลิสต์/ตัวนับเดิมไว้ ไม่แตะ state (รอรอบหน้ารีเฟรช)
+      // ⚠ ต้อง "คืนเลขรอบ" ด้วย — รอบที่ล้มต้องไม่ไปฆ่ารอบเก่าที่ยังบินอยู่และกำลังจะสำเร็จ
+      //   ตอน mount มี 2 รอบยิงพร้อมกันเสมอ (mount effect + effect[WO/Lot]) ถ้ารอบหลังล้ม
+      //   แล้วไม่คืนเลข รอบแรกที่โหลดสำเร็จจะถูกทิ้ง → จอค้างที่ #1 ลิสต์ว่าง = เคส BL06 กลับมา
+      if (rollsReqRef.current === myReq) rollsReqRef.current = myReq - 1
       console.warn('loadRollsForMachine พลาด — คงตัวนับเดิม:', e)
       return
     }
@@ -2412,31 +2461,28 @@ function WeighPage({ profile: initialProfile, onBack, asModal }: { profile: Mach
       merged = merged.filter((r: any) => !r.transferred && (r.item_code ?? '') === icNs)
     }
     // ระบบใหม่ (กรอ): เลขม้วนถัดไป = max(ม้วนดี ระบบใหม่ ยังไม่โอน ของ item นี้ "ทุก Lot") + 1
-    //   ให้ตรงกับตอน save เป๊ะ (กฎ "ยึด item") — ไม่ขึ้นกับม้วน item อื่นที่ใช้ Lot กรอร่วมกัน
-    const nsNextRollNo = async () => {
-      const icNs = (profile.itemCode ?? '').trim()
-      const nsRows = await fetchAll(() => supabase.from('production_rolls')
-        .select('roll_no').eq('item_code', icNs).eq('roll_type', 'good')
-        .eq('new_system', true).eq('transferred', false).order('id', { ascending: true }))
-      return Math.max(0, ...nsRows.map((x: any) => x.roll_no ?? 0)) + 1
-    }
+    //   ให้ตรงกับตอน save เป๊ะ (กฎ "ยึด item") — ใช้ helper ตัวเดียวกับฝั่งเซฟ ไม่เขียนซ้ำ
+    const nsNextRollNo = () => nextNewSystemRollNo(profile.itemCode ?? '')
     if (!merged.length) {
-      setRollNo(isRework && (profile as any).newSystem ? await nsNextRollNo() : 1)
+      const emptyNo = isRework && (profile as any).newSystem ? await nsNextRollNo() : 1
+      if (stale()) return
+      setRollNo(emptyNo)
       setBadRollNo(1); setWeighedRolls([]); setWeighedKg(0); return
     }
     const goodRolls = merged.filter((r: any) => r.roll_type === 'good')
     const total = goodRolls.reduce((s: number, r: any) => s + (r.weight ?? 0), 0)
+    const badRolls = merged.filter((r: any) => r.roll_type === 'bad')
+    // เป่า: เลขต่อเนื่อง (max+1 — โอนแล้วชั่งต่อไม่ถอยกลับ) · กรอ: เติมเลขที่หาย (gap-fill)
+    const nextGoodNo = (isRework && (profile as any).newSystem)
+      ? await nsNextRollNo()
+      : nextRollNo(goodRolls, isRework)
+    // ⚠ เขียน state ทั้งหมด "หลัง await ตัวสุดท้าย" ทีเดียว — จอจะได้ไม่ผสมของสองรอบ
+    if (stale()) return
     setWeighedKg(parseFloat(total.toFixed(dec)))
     setWeighedRolls(merged)
     // กรอ: ตั้งรอบปัจจุบัน = รอบล่าสุดที่มีในข้อมูล (ม้วนใหม่ต่อในรอบนั้น จนกว่าจะกดเริ่มรอบใหม่)
     if (isRework) setReworkRound(Math.max(1, ...merged.map((r:any)=>r.rework_batch ?? 1)))
-    const badRolls = merged.filter((r: any) => r.roll_type === 'bad')
-    // เป่า: เลขต่อเนื่อง (max+1 — โอนแล้วชั่งต่อไม่ถอยกลับ) · กรอ: เติมเลขที่หาย (gap-fill)
-    if (isRework && (profile as any).newSystem) {
-      setRollNo(await nsNextRollNo())
-    } else {
-      setRollNo(nextRollNo(goodRolls, isRework))
-    }
+    setRollNo(nextGoodNo)
     setBadRollNo(nextRollNo(badRolls, isRework))
   }
   // เก็บ ref ของ loadRollsForMachine ล่าสุดทุก render — กัน realtime callback (deps []) จับ closure เก่า
@@ -2648,8 +2694,49 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
         }
       }
 
+      // ── 0) กันใบสรุปซ้ำ (idempotent — แพตเทิร์นเดียวกับ autoCloseMonthJob) ──
+      //   เส้นทางที่เคยทำให้ซ้ำ: popup ถูกบล็อก → insert ลงไปแล้ว → ผู้ใช้กด Cancel
+      //   (ตามข้อความ "กด Cancel เพื่อพิมพ์ใบสรุปก่อน") → กดปิดงานใหม่อีกรอบ = 2 ใบ
+      //   หรือกดปุ่มปิดงานรัว ๆ / เน็ตช้าแล้วกดซ้ำ → ยอดผลิตในรายงานถูกนับเบิ้ล
+      //   ⚠ "ดึงงานกลับมาชั่งต่อแล้วปิดใหม่" เป็นการใช้งานปกติ — ห้ามบล็อก
+      //     จึงเทียบยอดจริง: ยอดเท่าเดิมเป๊ะ = ปิดซ้ำ (ข้าม insert) · ยอดขยับ = ปิดรอบใหม่ (insert ตามปกติ)
+      //   ⚠ อ่านไม่ได้ (เน็ตสะดุด) → ถามผู้ใช้ก่อน ไม่เดาเอง
+      let skipSummary = false
+      {
+        // ⚠ ขอบเขตต้องตรงกับยอดที่เพิ่งนับมา (closeFreshWO) เป๊ะ ๆ
+        //   เป่า/พิมพ์ = นับเฉพาะ WO นี้ → หาใบเดิมของ WO นี้
+        //   กรอ = นับทั้ง Lot (ไม่กรอง WO) → ต้องหาใบเดิมทั้ง Lot ด้วย ไม่งั้นเทียบคนละก้อน กันซ้ำไม่ติด
+        let pq = supabase.from('job_summaries')
+          .select('id, good_kg, good_rolls, bad_rolls, scrap_kg, closed_at')
+          .eq('machine_no', profile.machine_no)
+          .eq('lot_no', profile.lotNo)
+        if (closeFreshWO) pq = pq.eq('work_order', profile.woNo ?? '')
+        const { data: prev, error: prevErr } = await pq
+          .order('closed_at', { ascending: false }).limit(1)
+        if (prevErr) {
+          if (!confirm('⚠ ตรวจสอบใบสรุปเดิมไม่ได้ (เน็ตสะดุด)\nถ้าปิดงานต่อ อาจได้ใบสรุปซ้ำ — ดำเนินการต่อหรือไม่?')) {
+            setClosing(false); setShowCloseModal(false); return
+          }
+        } else if (prev && prev.length) {
+          const p0: any = prev[0]
+          // ⚠ เทียบเฉพาะ "ยอดผลิต" 4 ตัวเท่านั้น — ห้ามเอา transferred_kg มาเทียบ
+          //   transferred ถูกติ๊กจากฝั่งคลัง (ตอนรับเข้า) ไม่ใช่ฝั่งชั่ง ถ้าเอามาเทียบด้วยจะกลายเป็น:
+          //   ปิดงาน → คลังรับเข้า → ดึงงานกลับมาปิดซ้ำโดยไม่ได้ผลิตเพิ่มเลย → ยอดโอนต่างกัน → เขียนใบที่ 2
+          //   ใบสรุปเก็บยอด "สะสมทั้งงาน" และ History.tsx บวก good_kg รวมทุกใบ → ยอดผลิตเด้งเป็น 2 เท่า
+          //   ซึ่งคือบั๊กเดียวกับที่ด่านนี้ตั้งมาเพื่อกัน · ยอดโอนบนใบเก่าค้างเป็นเรื่องรอง ไม่แลกกับการนับซ้ำ
+          const same = Math.abs((p0.good_kg ?? 0) - parseFloat(dbGoodKg.toFixed(2))) < 0.005
+            && (p0.good_rolls ?? 0)  === dbGood.length
+            && (p0.bad_rolls ?? 0)   === dbBad.length
+            && Math.abs((p0.scrap_kg ?? 0) - parseFloat(dbScrapKg.toFixed(2))) < 0.005
+          if (same) {
+            skipSummary = true   // ยอดผลิตไม่ขยับเลย = ใบเดิมครอบคลุมอยู่แล้ว → ไม่เขียนซ้ำ (ปริ้น/เคลียร์เครื่องต่อได้ตามปกติ)
+            console.warn('ปิดงานซ้ำ — ยอดเท่าใบสรุปเดิม ไม่บันทึกใบใหม่:', p0.id)
+          }
+        }
+      }
+
       // ── 1) บันทึก job_summaries ก่อน (ground truth จาก DB + snapshot profile) ──
-      await supabase.from('job_summaries').insert({
+      if (!skipSummary) await supabase.from('job_summaries').insert({
         machine_no:     profile.machine_no,
         lot_no:         profile.lotNo,
         sale_order:     profile.soNo ?? '',
@@ -2807,7 +2894,9 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
           setCarryoverKg(prev => prev + weighedKgRef.current)
           setWeighedKg(0)
           setProfile(prev => ({ ...prev, lotNo: rolled }))
-          void supabase.from('machine_profiles').update({ lot_no: rolled }).eq('machine_no', p.machine_no ?? '')
+          // เขียนเฉพาะถ้า DB ยังเป็น lot เดิมที่จอนี้ถือ — จอค้าง (งานเก่า) ห้ามทับ lot ของงานปัจจุบัน
+          //   (เคสจริง BL09 1/10: จอค้างงาน 018409 ตื่นมา → เขียน 018410 ทับงานที่ชั่งอยู่ใน 000810)
+          void supabase.from('machine_profiles').update({ lot_no: rolled }).eq('machine_no', p.machine_no ?? '').eq('lot_no', p.lotNo)
         }
       })()
     }
@@ -2878,11 +2967,11 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
       const isNewSysRoll = isRework && isGood && ((selSrc as any)?.new_system || (profile as any).newSystem)
       let nsRollNo = 0
       if (isNewSysRoll) {
-        const ic = (profile.itemCode ?? '').trim()
-        const { data: nsRows } = await supabase.from('production_rolls')
-          .select('roll_no').eq('item_code', ic).eq('roll_type', 'good')
-          .eq('new_system', true).eq('transferred', false)
-        nsRollNo = Math.max(0, ...((nsRows ?? []).map((x:any) => x.roll_no ?? 0))) + 1
+        // ⚠ ห้าม strict ตรงนี้ — เน็ตหลุดแล้วโยน error จะเด้งออกไป catch นอกสุด = "บันทึกไม่สำเร็จ"
+        //   ม้วนไม่ถูกเก็บลงคิวออฟไลน์เลย → หน้างานชั่งไม่ได้ทั้งกะ (แอปนี้ต้องชั่งออฟไลน์ได้)
+        //   อ่านไม่ได้ → max=0 → เลข 1 → insert ชน 23505 → ตกลงคิวออฟไลน์ → flushQueue แจกเลขจริงตอน sync
+        //   (fetchAll ยังช่วยเรื่อง cap 1000 แถวอยู่ ซึ่งเป็นปัญหาที่ตั้งใจแก้จริง ๆ)
+        nsRollNo = await nextNewSystemRollNo(profile.itemCode ?? '')
       }
       // เลขม้วน: ข้ามเดือน → lot ใหม่ยังไม่มีม้วน → เริ่ม #1 (เศษ=0) · ปกติ → ใช้ตัวนับปัจจุบัน
       // ⚠ กันเลขม้วนซ้ำ (เป่า/พิมพ์): อ่าน max(roll_no) จาก DB สด ๆ ก่อน insert
@@ -3022,15 +3111,23 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
       // ── ถ้า roll_no ชน (unique violation 23505) → reload + retry ครั้งเดียว ──
       if (insertErr && (insertErr as any).code === '23505') {
         console.warn('roll_no ชน — กำลังหาเลขใหม่...')
-        const existing = await fetchAll(() => supabase.from('production_rolls')
-          .select('roll_no, roll_type, work_order')
-          .eq('machine_no', profile.machine_no)
-          .eq('lot_no', effLot)
-          .order('id', { ascending: true }))
-        // เป่า/พิมพ์: หาเลขว่างเฉพาะ WO เดียวกัน (นับตาม WO) · กรอ: ทั้ง item
-        const sameTypeRolls = existing.filter((x:any) =>
-          x.roll_type === actualType && (isRework || (x.work_order ?? '') === (profile.woNo ?? '')))
-        const newRollNo = nextRollNo(sameTypeRolls, isRework)
+        let newRollNo: number
+        if (isNewSysRoll) {
+          // ชุดระบบใหม่: ต้องใช้กติกา "ยึด item ข้ามทุก Lot" เหมือนตอนคิดเลขครั้งแรก
+          //   เดิมตกมาใช้กติกา Lot → ได้เลขคนละชุดกับที่ระบบใช้จริง
+          //   ไม่ strict ด้วยเหตุผลเดียวกับข้างบน — อ่านไม่ได้ต้องตกลงคิวออฟไลน์ ไม่ใช่เด้ง error
+          newRollNo = await nextNewSystemRollNo(profile.itemCode ?? '')
+        } else {
+          const existing = await fetchAll(() => supabase.from('production_rolls')
+            .select('roll_no, roll_type, work_order')
+            .eq('machine_no', profile.machine_no)
+            .eq('lot_no', effLot)
+            .order('id', { ascending: true }))
+          // เป่า/พิมพ์: หาเลขว่างเฉพาะ WO เดียวกัน (นับตาม WO) · กรอ: ทั้ง item
+          const sameTypeRolls = existing.filter((x:any) =>
+            x.roll_type === actualType && (isRework || (x.work_order ?? '') === (profile.woNo ?? '')))
+          newRollNo = nextRollNo(sameTypeRolls, isRework)
+        }
         const retryPayload = { ...payload, roll_no: newRollNo }
         const retry = await supabase.from('production_rolls').insert(retryPayload).select().single()
         inserted = retry.data
@@ -3049,13 +3146,22 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
       } else {
         data = inserted
       }
+      // ⚠ เลขม้วน "ที่ลงฐานข้อมูลจริง" — ถ้าเจอเลขชน (23505) แล้ว retry ด้วยเลขใหม่
+      //   useRollNo จะเป็นเลขเก่าที่ชน ใบปะหน้า/Log ต้องใช้เลขจริงไม่งั้นกระดาษกับระบบไม่ตรงกัน
+      //   ออฟไลน์: data = payload ที่ queue ไว้ → roll_no เท่ากับ useRollNo อยู่แล้ว
+      const savedRollNo: number = (data as any)?.roll_no ?? useRollNo
+      // ⚠ ทิ้งผลโหลดม้วนที่ "ออกตัวก่อนม้วนนี้ลง DB" — มันยังไม่เห็นม้วนที่เพิ่งชั่ง
+      //   ถ้าปล่อยให้ลงทีหลัง จะทับตัวนับกลับไปเลขเก่า → ม้วนถัดไปได้เลขซ้ำ
+      //   ปลอดภัยเพราะจอไม่ได้รอผลโหลดนั้น — ฟังก์ชันนี้เซ็ต weighedRolls/weighedKg/rollNo เองครบ
+      //   ด้านล่างแล้ว (ไม่ได้พึ่ง realtime ซึ่งดักเฉพาะ event UPDATE ไม่ใช่ INSERT)
+      rollsReqRef.current++
 
       setLastRoll({ ...data, weighType: actualType })
       if (monthRolled) {
         // ข้ามเดือนสำเร็จ → เปลี่ยน lot บนจอเป็นเดือนใหม่ + เก็บลง machine_profiles
         //   useEffect[profile.lotNo] จะรีโหลดม้วนของ lot ใหม่ → ยอด/เลขม้วนตั้งใหม่ให้เอง
         setProfile(prev => ({ ...prev, lotNo: effLot }))
-        void supabase.from('machine_profiles').update({ lot_no: effLot }).eq('machine_no', profile.machine_no ?? '')
+        void supabase.from('machine_profiles').update({ lot_no: effLot }).eq('machine_no', profile.machine_no ?? '').eq('lot_no', profile.lotNo ?? '')
         // ยอดเดือนเก่า (weighedKg ของ lot เดิม) ยกเป็น carryover ทันที — กันแฟลช "เหลือ=เต็มเป้า"
         //   ก่อน effect ดึงยอดจริงมา reconcile (ได้ค่าเท่ากัน)
         setCarryoverKg(prev => prev + weighedKg)
@@ -3080,14 +3186,19 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
         const sc = Math.max(0, (rwUseSrc.weight ?? 0) - saveWeight)
         await supabase.from('production_rolls').update({
           rework_status: 'reworked',
-          rework_remark: `กรอเสร็จ (ชั่งที่เครื่องผลิต ${profile.machine_no}) · หยิบมา ${fmt(rwUseSrc.weight ?? 0, dec)} · ชั่งได้ ${fmt(saveWeight, dec)} · เศษ ${fmt(sc, dec)} Kg → ออกม้วน Lot ${effLot} #${useRollNo}`,
+          rework_remark: `กรอเสร็จ (ชั่งที่เครื่องผลิต ${profile.machine_no}) · หยิบมา ${fmt(rwUseSrc.weight ?? 0, dec)} · ชั่งได้ ${fmt(saveWeight, dec)} · เศษ ${fmt(sc, dec)} Kg → ออกม้วน Lot ${effLot} #${savedRollNo}`,
         }).eq('id', rwUseSrc.id)
         setRwSel(null)
         setRwSrcRolls(prev => prev.filter(x => x.id !== rwUseSrc.id))
+        // ⚠ ปลดติ๊ก "🔁 ม้วนนี้มาจากกรอ" ด้วย — เดิมเคลียร์แค่ม้วนต้นทาง ติ๊กค้างไว้
+        //   ม้วนถัดไปที่เป็นม้วนเป่าปกติจะกดเซฟไม่ผ่าน (โดนเด้งให้เลือกม้วนต้นทาง)
+        //   เสี่ยงหน้างานเลือกม้วนมั่ว ๆ เพื่อผ่านด่าน → ข้อมูลต้นทางผิด
+        setFromRework(false)
       }
       // ปิดงาน + เด้งออกอัตโนมัติ — ทำทุกครั้งที่ชั่งม้วนกรอสำเร็จ (แม้ไม่ได้ติ๊กม้วนต้นทาง)
       //   เงื่อนไข: งานนี้ไม่มีม้วนต้นทางที่ยัง "reworking" เหลือ → ถือว่าจบ
-      if (isRework && isGood && inserted && reworkJobId) {
+      //   ⚠ ยกเว้นโหมดม้วนนอกระบบ — ตั้งที่มาครั้งเดียวแล้วชั่งหลายม้วนต่อเนื่อง ให้หน้างานกด "จบงาน" เอง
+      if (isRework && isGood && inserted && reworkJobId && !useManual) {
         try {
           const { data: wds } = await supabase.from('rework_withdrawals').select('source_roll_id').eq('job_id', reworkJobId)
           const ids = [...new Set((wds ?? []).map((w: any) => w.source_roll_id).filter(Boolean))]
@@ -3112,7 +3223,7 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
         const { data: j } = await supabase.from('rework_jobs').select('planned_qty').eq('id', reworkJobId).maybeSingle()
         const newPlanned = ((parseFloat(j?.planned_qty ?? '0') || 0) + useManual.kg).toFixed(2)
         await supabase.from('rework_jobs').update({ planned_qty: newPlanned }).eq('id', reworkJobId)
-        setManualSrcText(''); setManualSrcKg('')
+        setManualSrcKg('')   // เก็บ "ที่มา" ไว้ — ม้วนถัดไปชั่งต่อได้เลยไม่ต้องตั้งใหม่ (เคลียร์แค่ น.น.หยิบมา)
       }
 
       // ── จำค่าที่กรอกเอง: Mat/แกน/ชื่อ (เติมตอนว่าง) + ความยาว/Pcs (ยึด item · แก้แล้วทับ) กลับเข้า master ──
@@ -3133,7 +3244,7 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
         customer:     profile.custName,
         cust_branch:  (profile as any).custBranch ?? '',
         width_unit:   profile.widthUnit ?? 'cm',
-        roll_no:      useRollNo,
+        roll_no:      savedRollNo,
         roll_type:    actualType,
         gross_weight: gross,
         core_weight:  isScrap ? 0 : core,
@@ -3170,11 +3281,11 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
         //   เดิมใช้ของ profile (เครื่องกรอ) → ใบแรกที่ปริ้นตอนชั่งเป็น "เบสท์เวิลด์ฯ" ไม่ตรงกับใบผลิต
         printLabel({...profile, lotNo: effLot, length: lengthVal || profile.length, pcs: pcsVal || profile.pcs, inspector,
           headerText: payload.header_text, blankHeader: payload.blank_header,
-          custCode: payload.cust_code, custBranch: payload.cust_branch, custAddress: payload.cust_address}, useRollNo, gross, saveWeight, (isRework ? 'short' : (profile.labelSize ?? 'long')),'good', '', data.id)
+          custCode: payload.cust_code, custBranch: payload.cust_branch, custAddress: payload.cust_address}, savedRollNo, gross, saveWeight, (isRework ? 'short' : (profile.labelSize ?? 'long')),'good', '', data.id)
         // กรอต่อ: ม้วนต้นทางที่ 2 ถูกรวมเข้าม้วนนี้แล้ว → mark consumed (หลุดจากลิสต์ต้นทาง)
         if (useSrc2) {
           supabase.from('production_rolls')
-            .update({ rework_status: 'reworked', rework_remark: `กรอต่อรวมกับ Lot ${useSrc.lot_no} #${useSrc.roll_no} → ออกม้วน #${useRollNo}` })
+            .update({ rework_status: 'reworked', rework_remark: `กรอต่อรวมกับ Lot ${useSrc.lot_no} #${useSrc.roll_no} → ออกม้วน #${savedRollNo}` })
             .eq('id', useSrc2.id).then(() => loadSrcRolls(), () => {})
           setSelSrc2(null)
           setMergeMode(false)   // กรอต่อเสร็จ → กลับโหมดปกติ (เห็นเฉพาะม้วนของงาน)
@@ -3188,7 +3299,7 @@ body{font-family:'Sarabun','Tahoma',sans-serif;font-size:11pt;color:#000;padding
       } else if (isBad) {
         const newList = [...(monthRolled ? [] : weighedRolls), data]
         setBadRollNo(nextRollNo(newList.filter((r:any) => r?.roll_type === 'bad')))
-        printLabel({...profile, lotNo: effLot, inspector, headerText: hdrText, blankHeader: hdrBlank}, useRollNo, gross, saveWeight, (isRework ? 'short' : (profile.labelSize ?? 'long')),'bad', badReason, data.id)
+        printLabel({...profile, lotNo: effLot, inspector, headerText: hdrText, blankHeader: hdrBlank}, savedRollNo, gross, saveWeight, (isRework ? 'short' : (profile.labelSize ?? 'long')),'bad', badReason, data.id)
         setBadReason('')
       } else {
         // เศษ — ไม่มี roll_no ไม่นับม้วน พิมพ์ label แยก

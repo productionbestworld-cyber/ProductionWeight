@@ -126,7 +126,8 @@ function dbToProfile(row: any): MachineProfile {
     headerText:  row.header_text  ?? '',
     blankHeader: row.blank_header ?? false,
     labelPosition: (row.label_position ?? '') as ''|'head'|'side',
-    section:     (row.section     ?? 'blow') as 'blow'|'print'|'rewind',
+    // แผนกพิมพ์เลิกใช้แล้ว — เครื่องที่ค้างเป็น 'print' (เช่น BL04/BL05) จะหายจากทุกหน้า → ดึงกลับเป็นเป่า (กดบันทึกแล้วเขียนกลับ DB)
+    section:     (row.section === 'rewind' ? 'rewind' : 'blow') as 'blow'|'print'|'rewind',
     soNo:        row.sale_order   ?? '',
     woNo:        row.work_order    ?? '',
     deliveryDate: row.delivery_date ?? '',
@@ -377,7 +378,7 @@ function EditModal({ p, products, onChange, onAutoFill, onRemove, onClose, onPro
             <div>
               <label className="block text-[10px] text-slate-500 mb-1">แผนก *</label>
               <div className="flex gap-1">
-                {([{key:'blow',label:'🌬 เป่า'},{key:'print',label:'🖨 พิมพ์'},{key:'rewind',label:'🔁 กรอ'}] as const).map(s => (
+                {([{key:'blow',label:'🌬 เป่า'},{key:'rewind',label:'🔁 กรอ'}] as const).map(s => (
                   <button key={s.key} onMouseDown={e => { e.preventDefault(); onChange('section', s.key) }}
                     className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-colors ${p.section===s.key?'bg-brand-600 text-white':'bg-slate-800 text-slate-400 hover:text-white'}`}>
                     {s.label}
@@ -728,7 +729,7 @@ export default function MachineSettings({ dept }: { dept?: 'blow'|'rewind' }) {
             <div>
               <label className="block text-xs text-slate-400 mb-1.5">แผนก</label>
               <div className="flex gap-2 mb-3">
-                {([{key:'blow',label:'🌬 ผลิต(เป่า)'},{key:'print',label:'🖨 ผลิต(พิมพ์)'},{key:'rewind',label:'🔁 กรอ(Rework)'}] as const).map(s=>(
+                {([{key:'blow',label:'🌬 ผลิต(เป่า)'},{key:'rewind',label:'🔁 กรอ(Rework)'}] as const).map(s=>(
                   <button key={s.key} onClick={() => setNewSection(s.key)}
                     className={`flex-1 py-2 rounded-xl text-sm font-bold transition-colors ${newSection===s.key?'bg-brand-600 text-white':'bg-slate-800 text-slate-400 hover:text-white'}`}>
                     {s.label}
@@ -795,21 +796,18 @@ export default function MachineSettings({ dept }: { dept?: 'blow'|'rewind' }) {
       {/* Tab switcher */}
       {(() => {
         const blowProfiles   = profiles.filter(p => (p.section ?? 'blow') === 'blow')
-        const printProfiles  = profiles.filter(p => p.section === 'print')
         const rewindProfiles = profiles.filter(p => p.section === 'rewind')
         const rdy = (arr: typeof profiles) => arr.filter(p => p.machine_no && p.custName && p.productName && (p.itemCode || p.matCode) && p.lotNo).length
         const blowReady   = rdy(blowProfiles)
-        const printReady  = rdy(printProfiles)
         const rewindReady = rdy(rewindProfiles)
         const sec         = activeTab
-        const secProfiles = sec === 'blow' ? blowProfiles : sec === 'print' ? printProfiles : rewindProfiles
+        const secProfiles = sec === 'rewind' ? rewindProfiles : blowProfiles
 
         return (<>
           {/* Tab buttons — ถ้า dept ถูก lock แสดงแค่ฝั่งเดียว */}
           <div className="flex gap-2">
             {([
               { key:'blow',   emoji:'🌬', label:'ผลิต(เป่า)',   count: blowProfiles.length,   ready: blowReady,   border:'border-blue-500',   bg:'bg-blue-500/10',   badge:'bg-blue-500/20 text-blue-300' },
-              { key:'print',  emoji:'🖨', label:'ผลิต(พิมพ์)', count: printProfiles.length,  ready: printReady,  border:'border-purple-500', bg:'bg-purple-500/10', badge:'bg-purple-500/20 text-purple-300' },
               { key:'rewind', emoji:'🔁', label:'กรอ(Rework)', count: rewindProfiles.length, ready: rewindReady, border:'border-green-500',  bg:'bg-green-500/10',  badge:'bg-green-500/20 text-green-300' },
             ] as const).filter(t => !dept || t.key === dept).map(t => (
               <button key={t.key} onClick={() => setActiveTab(t.key)}

@@ -63,12 +63,16 @@ export default function History({ dept }: { dept?: 'blow'|'rewind' }) {
 
   async function load() {
     setLoading(true)
-    let q = supabase.from('job_summaries').select('*').order('closed_at',{ ascending: false })
-    if (dateFrom) q = q.gte('closed_at', dateFrom)
-    if (dateTo)   q = q.lte('closed_at', dateTo + 'T23:59:59')
-    if (dept)     q = q.or(`section.eq.${dept},section.is.null`)
-    const { data } = await q
-    setSummaries(data ?? [])
+    // ⚠ ดึงทีละหน้า — query เปล่าโดน cap 1000 แถวเงียบ ๆ ใบสรุปเก่าจะหายจากหน้าประวัติ
+    //   (หน้านี้คือที่ที่หน้างานเข้ามาปริ้นใบสรุปย้อนหลัง — ขาดไปแล้วหาไม่เจอ)
+    const data = await fetchAll(() => {
+      let q = supabase.from('job_summaries').select('*')
+      if (dateFrom) q = q.gte('closed_at', dateFrom)
+      if (dateTo)   q = q.lte('closed_at', dateTo + 'T23:59:59')
+      if (dept)     q = q.or(`section.eq.${dept},section.is.null`)
+      return q.order('closed_at', { ascending: false }).order('id', { ascending: false })
+    })
+    setSummaries(data)
     setLoading(false)
 
     // ── โหลดสถานะการโอนของ rolls — รวมตาม (machine_no | lot_no) ──
